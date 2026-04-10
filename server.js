@@ -29,11 +29,23 @@ const technicianSchema = new mongoose.Schema({
     profilePic: String,    
     nicFrontPic: String,        
     nicBackPic: String,
+    
+    bankDetails: String,
+    bankProofPic: String,
+
+    // 🔴 අලුත්: Live Location එක සඳහා GeoJSON
+    locationCoordinates: {
+        type: { type: String, enum: ['Point'], default: 'Point' },
+        coordinates: { type: [Number], default: [0, 0] } // [longitude, latitude]
+    },
 
     rating: { type: Number, default: 5.0 }, 
     jobs: { type: Number, default: 0 },
     status: { type: String, default: 'pending' } 
 });
+
+// දුර ගණනය කිරීමට Geospatial Index එකක් සෑදීම
+technicianSchema.index({ locationCoordinates: "2dsphere" });
 
 const Worker = mongoose.model('Worker', technicianSchema);
 
@@ -43,9 +55,14 @@ const jobSchema = new mongoose.Schema({
     category: String,
     location: String,
     description: String,
-
-    // 🔴 අලුතින් එකතු කළ Media Field එක (Photos/Videos සේව් වෙන්න)
     media: [{ type: String }], 
+    paymentMode: { type: String, default: 'Cash' },
+
+    // 🔴 අලුත්: Job එකේ Location එක සඳහා GeoJSON
+    locationCoordinates: {
+        type: { type: String, enum: ['Point'], default: 'Point' },
+        coordinates: { type: [Number], default: [0, 0] } // [longitude, latitude]
+    },
 
     status: { type: String, default: 'pending' }, 
     taskerId: { type: String, default: null },
@@ -56,6 +73,9 @@ const jobSchema = new mongoose.Schema({
     quotationStatus: { type: String, default: 'none' }, 
     createdAt: { type: Date, default: Date.now }
 });
+
+// දුර ගණනය කිරීමට Geospatial Index එකක් සෑදීම
+jobSchema.index({ locationCoordinates: "2dsphere" });
 
 const Job = mongoose.model('Job', jobSchema);
 
@@ -167,6 +187,32 @@ app.get('/api/admin/taskers/all', async (req, res) => {
     catch (error) { res.status(500).json({ message: "දෝෂයක්!" }); }
 });
 
+// 🔴 Admin Panel eka sathi add kelele navin API - Customers
+app.get('/api/admin/customers/all', async (req, res) => {
+    try { res.json(await Customer.find().sort({ _id: -1 })); } 
+    catch (error) { res.status(500).json({ message: "දෝෂයක්!" }); }
+});
+
+// 🔴 Admin Panel eka sathi add kelele navin API - Jobs
+app.get('/api/admin/jobs/all', async (req, res) => {
+    try {
+        const jobs = await Job.find().sort({ _id: -1 });
+        const jobsWithDetails = await Promise.all(jobs.map(async (job) => {
+            let taskerName = "N/A";
+            if (job.taskerId && job.taskerId !== "undefined" && job.taskerId !== "null") {
+                try {
+                    let query = String(job.taskerId).length === 24 ? { _id: job.taskerId } : { id: Number(job.taskerId) };
+                    const t = await Worker.findOne(query);
+                    if(t) taskerName = t.nameEn;
+                } catch(e) {}
+            }
+            return { ...job._doc, taskerName };
+        }));
+        res.json(jobsWithDetails);
+    } 
+    catch (error) { res.status(500).json({ message: "දෝෂයක්!" }); }
+});
+
 app.put('/api/admin/taskers/:id/update-status', async (req, res) => {
     try {
         const workerId = req.params.id;
@@ -178,9 +224,34 @@ app.put('/api/admin/taskers/:id/update-status', async (req, res) => {
 
 app.get('/api/admin/clear-database', async (req, res) => {
     try {
-        await Worker.deleteMany({}); await Job.deleteMany({});
-        res.send(`<h1 style="color:red; text-align:center; padding:50px;">Database Cleared!</h1>`);
-    } catch (error) { res.status(500).send("Error"); }
+        // ඔක්කොම ඩේටා මකන්න මේ ටික පාවිච්චි වෙනවා
+        await Worker.deleteMany({}); 
+        await Job.deleteMany({});
+        await Customer.deleteMany({}); // අලුතින් දැම්මේ: Customers ලව මකන්න
+        await Message.deleteMany({});  // අලුතින් දැම්මේ: පරණ මැසේජ් ටික මකන්න
+
+        res.send(`<h1 style="color:red; text-align:center; padding:50px;">Database සම්පූර්ණයෙන්ම Cleared!</h1>`);
+    } catch (error) { 
+        res.status(500).send("Error"); 
+    }
+});
+
+// Admin Panel එකෙන් Tasker ව Delete කිරීම
+app.delete('/api/admin/taskers/:id', async (req, res) => {
+    try {
+        const workerId = req.params.id;
+        let query = workerId.length === 24 ? { _id: workerId } : { id: Number(workerId) };
+        await Worker.findOneAndDelete(query);
+        res.json({ message: "Tasker deleted successfully" });
+    } catch (error) { res.status(500).json({ message: "Error deleting tasker" }); }
+});
+
+// Admin Panel එකෙන් Customer ව Delete කිරීම
+app.delete('/api/admin/customers/:id', async (req, res) => {
+    try {
+        await Customer.findByIdAndDelete(req.params.id);
+        res.json({ message: "Customer deleted successfully" });
+    } catch (error) { res.status(500).json({ message: "Error deleting customer" }); }
 });
 
 // ==========================================
@@ -188,14 +259,52 @@ app.get('/api/admin/clear-database', async (req, res) => {
 // ==========================================
 app.post('/api/jobs', async (req, res) => {
     try {
-        const newJob = new Job({ ...req.body, status: 'pending' });
+        let coords = [0, 0];
+        // 🔴 අලුත්: Customer App එකෙන් එන "lat, lng" ලොකේෂන් එක වෙන් කර ගැනීම
+        if (req.body.location && req.body.location.includes(',')) {
+            const parts = req.body.location.split(',');
+            const lat = parseFloat(parts[0].trim());
+            const lng = parseFloat(parts[1].trim());
+            if (!isNaN(lat) && !isNaN(lng)) {
+                coords = [lng, lat]; // GeoJSON Format: [longitude, latitude]
+            }
+        }
+
+        const newJob = new Job({ 
+            ...req.body, 
+            status: 'pending',
+            locationCoordinates: { type: 'Point', coordinates: coords }
+        });
         await newJob.save();
         res.status(201).json(newJob);
     } catch (error) { res.status(500).json({ message: "Error" }); }
 });
 
 app.get('/api/jobs/pending', async (req, res) => {
-    try { res.json(await Job.find({ status: 'pending' }).sort({ _id: -1 })); } 
+    try {
+        const { lat, lng, category } = req.query;
+        let query = { status: 'pending' };
+
+        // 🔴 අලුත්: Tasker ගේ ලොකේෂන් එකයි කැටගරි එකයි ආවොත් 20km ඇතුළත ඒවා විතරක් ෆිල්ටර් කරනවා
+        if (lat && lng && category) {
+            // කැටගරි එක කමා (,) වලින් වෙන් කරලා Array එකක් කරනවා (බාස්ගේ ජොබ්ස් කීපයක් තියෙන්න පුළුවන් නිසා)
+            const catArray = category.split(',').map(c => c.trim());
+            query.category = { $in: catArray };
+            
+            // කිලෝමීටර් 20 රේඩියස් එක
+            query.locationCoordinates = {
+                $near: {
+                    $geometry: {
+                        type: "Point",
+                        coordinates: [parseFloat(lng), parseFloat(lat)]
+                    },
+                    $maxDistance: 20000 // මීටර් 20,000 = කිලෝමීටර් 20
+                }
+            };
+        }
+
+        res.json(await Job.find(query).sort({ _id: -1 })); 
+    } 
     catch (error) { res.status(500).json({ message: "Error" }); }
 });
 
@@ -321,10 +430,6 @@ app.put('/api/jobs/:id/send-quotation', async (req, res) => {
         res.json({ message: "Quotation sent", job: updatedJob });
     } catch (error) { res.status(500).json({ message: "Error" }); }
 });
-
-const path = require('path');
-app.use(express.static(path.join(__dirname, 'build')));
-app.get('*', (req, res) => { res.sendFile(path.join(__dirname, 'build', 'index.html')); });
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`🚀 Server is running on port: ${PORT}`));
